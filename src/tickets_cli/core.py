@@ -21,6 +21,11 @@ from importlib.resources import files as package_files
 
 PROG = "tickets"
 STATES = ("backlog", "inprogress", "blocked", "done")
+# The legal state changes. `set_state` refuses any other pair, so a blocked
+# ticket reaches `done` only by way of `inprogress`.
+TRANSITIONS = {("backlog", "inprogress"), ("blocked", "inprogress"),
+               ("inprogress", "blocked"), ("inprogress", "done"),
+               ("inprogress", "backlog")}
 # The directory a ticket file lives in follows its state; backlog is the
 # only state whose file sits in the root.
 STATE_DIR = {"backlog": "", "inprogress": "in-progress",
@@ -109,6 +114,13 @@ def ticket_path(t, slug, state="backlog"):
     return os.path.join(t, slug + ".md")
 
 
+def normalize_slug(arg):
+    """The slug named by a command-line argument: the file name without its
+    `.md` suffix, so `foo`, `foo.md` and `blocked/foo.md` all name `foo`."""
+    name = os.path.basename(arg.rstrip("/"))
+    return name[:-3] if name.endswith(".md") else name
+
+
 def find_ticket(t, slug):
     """Path of a ticket file, in the directory its location implies; None
     if absent."""
@@ -177,6 +189,14 @@ class Lock:
         self.f.close()
 
 
+def refuse_protected_branch(root):
+    branch = current_branch(root)
+    if branch in PROTECTED_BRANCHES:
+        die(f"the project repository is on the protected branch "
+            f"`{branch}`; the human's rules forbid commits there. "
+            f"Ask the human where ticket commits should go.")
+
+
 def commit(t, message, paths):
     """Commit exactly the given paths, under the lock. A no-op when the
     paths match HEAD already. The message carries the `ai(tickets):` prefix
@@ -188,11 +208,7 @@ def commit(t, message, paths):
             repo = t
             run(["git", "-C", t, "add", "-A"])
         else:
-            branch = current_branch(root)
-            if branch in PROTECTED_BRANCHES:
-                die(f"the project repository is on the protected branch "
-                    f"`{branch}`; the human's rules forbid commits there. "
-                    f"Ask the human where ticket commits should go.")
+            refuse_protected_branch(root)
             repo = root
             rels = [os.path.relpath(p, root) for p in paths]
             run(["git", "-C", root, "add", "--"] + rels)
@@ -204,14 +220,93 @@ def commit(t, message, paths):
     out(f"committed: {message}")
 
 
+def uncommitted(repo, t):
+    """Tracked files under `t` that differ from HEAD, as absolute path to
+    the two-letter porcelain status (index, worktree)."""
+    raw = run(["git", "-C", repo, "status", "--porcelain=v1", "-z",
+               "--untracked-files=no", "--", os.path.relpath(t, repo)])
+    entries, parts, i = {}, raw.split("\0"), 0
+    while i < len(parts):
+        entry = parts[i]
+        i += 1
+        if len(entry) < 4:
+            continue
+        if entry[0] in "RC":
+            i += 1  # a rename or copy entry is followed by the original path
+        entries[os.path.join(repo, entry[3:])] = entry[:2]
+    return entries
+
+
+# Frontmatter fields that move only through `tickets` commands; a human
+# who changes them by hand is refused.
+GUARDED_FIELDS = ("state", "session", "taken-at", "done-at")
+
+
+def guarded_value(fm, field):
+    return sessions(fm) if field == "session" else fm.get(field)
+
+
+def check_manual_edits(t, slug, fm):
+    """Validate a human's uncommitted work on the ticket before the CLI
+    commits the state change on top of it. Returns the repository that
+    holds the ticket and the uncommitted entries under `.tickets/`."""
+    repo = project_root(t)
+    if not is_nested(t):
+        refuse_protected_branch(repo)
+    path = find_ticket(t, slug)
+    assert path is not None  # the caller loaded the ticket
+    rel = os.path.relpath(path, repo)
+    code, head_text = try_run(["git", "-C", repo, "show", f"HEAD:{rel}"])
+    if code != 0:
+        die(f"{rel} is not tracked in {repo}: .tickets/ is neither its own "
+            f"repository nor tracked by the project repository (--no-git "
+            f"skips git)")
+    head_fm, _ = parse_ticket_text(head_text, f"HEAD:{rel}")
+    changed = [f for f in GUARDED_FIELDS
+               if guarded_value(head_fm, f) != guarded_value(fm, f)]
+    if changed:
+        die(f"{slug}: {', '.join(changed)} changed by hand; these fields "
+            f"move only through `tickets` commands. Restore them in "
+            f"{rel}.")
+    entries = uncommitted(repo, t)
+    status = entries.get(path)
+    if status and status[1] != " ":
+        die(f"{slug} has unstaged changes; stage them with "
+            f"`git -C {repo} add {rel}` so they go into the commit "
+            f"(--no-git skips git)")
+    if os.path.join(t, "TODO.md") in entries:
+        die("TODO.md has uncommitted changes; the ledger is committed with "
+            "the ticket, so commit or stash them first (--no-git skips git)")
+    return repo, entries
+
+
+def commit_paths(t, repo, message, paths):
+    """Commit only `paths` as the worktree holds them, whatever else is
+    staged; other staged changes stay staged. The message carries the
+    `ai(tickets):` prefix."""
+    message = "ai(tickets): " + message
+    rels = [os.path.relpath(p, repo) for p in paths]
+    with Lock(t):
+        run(["git", "-C", repo, "add", "-A", "--"] + rels)
+        run(["git", "-C", repo, "commit", "-m", message, "--"] + rels)
+    out(f"committed: {message}")
+
+
 # ------------------------------------------------------------ frontmatter
 
 def parse_ticket(path):
     try:
         with open(path) as f:
-            lines = f.read().splitlines()
+            text = f.read()
     except OSError as e:
         die(f"cannot read {path}: {e}")
+    return parse_ticket_text(text, path)
+
+
+def parse_ticket_text(text, path):
+    """Split ticket text into its frontmatter dict and body lines; `path`
+    names the source in errors."""
+    lines = text.splitlines()
     if not lines or lines[0].strip() != "---":
         die(f"{path}: missing frontmatter")
     try:
@@ -249,8 +344,12 @@ def render_ticket(fm, body):
     out_lines = ["---",
                  f'title: "{fm["title"]}"',
                  f"state: {fm['state']}"]
-    if fm.get("session"):
-        out_lines.append(f"session: {fm['session']}")
+    ids = sessions(fm)
+    if len(ids) == 1:
+        out_lines.append(f"session: {ids[0]}")
+    elif ids:
+        out_lines.append("session:")
+        out_lines += [f"  - {s}" for s in ids]
     if fm.get("taken-at"):
         out_lines.append(f"taken-at: {fm['taken-at']}")
     if fm.get("done-at"):
@@ -302,17 +401,20 @@ def blocked_sections(body):
     return n
 
 
-def set_state(fm, body, state, session=None, drop_session=False, ref=None):
-    """`ref` is the work ref: recorded as `taken-at` when taking (kept if
-    the ticket already has one, as a blocked ticket does) and as `done-at`
-    when finishing. Returning to backlog drops both."""
+def set_state(fm, body, state, session, ref=None):
+    """Change the ticket's state; every state change passes through here and
+    only the pairs in TRANSITIONS are accepted. `session` joins the ticket's
+    session list as its last entry. `ref` is the work ref: recorded as
+    `taken-at` when taking (kept if the ticket already has one, as a blocked
+    ticket does) and as `done-at` when finishing. Returning to backlog drops
+    both."""
+    if (fm["state"], state) not in TRANSITIONS:
+        die(f"{fm['state']} → {state} is not a transition")
     fm["state"] = state
-    if drop_session:
-        fm.pop("session", None)
+    fm["session"] = [s for s in sessions(fm) if s != session] + [session]
+    if state == "backlog":
         fm.pop("taken-at", None)
         fm.pop("done-at", None)
-    elif session:
-        fm["session"] = session
     if ref and state == "inprogress":
         fm.setdefault("taken-at", ref)
     elif ref and state == "done":
@@ -380,11 +482,28 @@ def write_ledger(t, entries):
 
 # ---------------------------------------------------------------- session
 
+MANUAL = "manual"
+
+
 def session_id(given):
-    sid = given or os.environ.get("CLAUDE_CODE_SESSION_ID")
-    if not sid:
-        die("no session id: pass --session or set $CLAUDE_CODE_SESSION_ID")
-    return sid
+    """The calling session: `--session`, else $CLAUDE_CODE_SESSION_ID, else
+    `manual` — a human running the CLI from a plain shell."""
+    return given or os.environ.get("CLAUDE_CODE_SESSION_ID") or MANUAL
+
+
+def sessions(fm):
+    """The ticket's `session` as a list, oldest first. The frontmatter holds
+    a single id as a scalar and several as a list."""
+    s = fm.get("session")
+    if not s:
+        return []
+    return list(s) if isinstance(s, list) else [s]
+
+
+def owner(fm):
+    """The session that last worked on the ticket, or None."""
+    ids = sessions(fm)
+    return ids[-1] if ids else None
 
 
 # ---------------------------------------------------------------- commands
@@ -488,9 +607,9 @@ def batch(t, slug, sid):
         if st == "done":
             return
         if st == "inprogress":
-            if fm.get("session") == sid:
+            if owner(fm) == sid:
                 return
-            waits.append((s, fm.get("session")))
+            waits.append((s, owner(fm)))
             return
         if st == "blocked" and blocked_sections(body):
             die(f"cannot take {slug}: {s} is blocked with unresolved "
@@ -586,31 +705,87 @@ def finish_target(t, slug, sid):
     fm, body = load_ticket(t, slug)
     if fm["state"] != "inprogress":
         die(f"{slug} is {fm['state']}, not inprogress")
-    if fm.get("session") != sid:
-        die(f"{slug} is claimed by session {fm.get('session')}, not yours")
+    if sid != MANUAL and owner(fm) != sid:
+        die(f"{slug} is claimed by session {owner(fm)}, not yours")
     return fm, body
 
 
-def done(t, slug, sid):
-    fm, body = finish_target(t, slug, sid)
-    set_state(fm, body, "done", ref=work_ref(t))
-    paths, moved = set(), {}
+def drop_blocked(body):
+    """The body without its `## Blocked` section."""
+    kept, skipping = [], False
+    for line in body:
+        if line.startswith("## "):
+            skipping = line.strip() == "## Blocked"
+        if not skipping:
+            kept.append(line)
+    return kept
+
+
+def move(t, slug, fm, body, state, sid, no_git, verb, ref=None,
+         drop_from_ledger=False):
+    """Carry out one transition of the loaded ticket: write the files,
+    rewrite the links, commit as `<verb> <slug>`. A human's commit
+    (`manual <verb> <slug>`) carries the ticket's staged edits with the
+    state change and nothing else that is staged; `no_git` rewrites the files
+    and commits nothing."""
+    manual = sid == MANUAL
+    repo, dirty = check_manual_edits(t, slug, fm) \
+        if manual and not no_git else (None, {})
+    set_state(fm, body, state, sid, ref=ref)
+    todo = os.path.join(t, "TODO.md")
+    paths, moved = {todo}, {}
     with Lock(t):
         old, new = write_ticket(t, slug, fm, body)
         paths |= {old, new}
         note_move(moved, old, new)
-        entries, _, _ = read_ledger(t)
-        entries = [e for e in entries if e["slug"] != slug]
-        write_ledger(t, entries)
-    fix_links(t, moved)
-    paths.add(os.path.join(t, "TODO.md"))
-    commit(t, f"done {slug}", sorted(paths))
+        if drop_from_ledger:
+            entries, _, _ = read_ledger(t)
+            entries = [e for e in entries if e["slug"] != slug]
+            write_ledger(t, entries)
+    rewritten = [p for p in fix_links(t, moved) if p not in paths]
+    if no_git:
+        return
+    if not manual:
+        commit(t, f"{verb} {slug}", sorted(paths))
+        return
+    # Links rewritten in a file that already had uncommitted changes stay in
+    # the worktree: committing the file would commit those changes too.
+    left = [p for p in rewritten if p in dirty]
+    if left:
+        out("links rewritten in files with uncommitted changes, left "
+            "uncommitted: " + ", ".join(os.path.relpath(p, t) for p in left))
+    paths |= {p for p in rewritten if p not in dirty}
+    commit_paths(t, repo, f"manual {verb} {slug}", sorted(paths))
+
+
+def unblock(t, slug, sid, no_git):
+    """blocked → inprogress for this ticket alone, without its dependency
+    batch. A human decides that the blocks are resolved; any other session
+    must have removed the `## Blocked` subsections already."""
+    fm, body = load_ticket(t, slug)
+    if blocked_sections(body) and sid != MANUAL:
+        die(f"{slug} is blocked with unresolved blocks; resolve them first "
+            f"(remove their sections from the body), or wait")
+    move(t, slug, fm, drop_blocked(body), "inprogress", sid, no_git,
+         "take", ref=work_ref(t))
+
+
+def done(t, slug, sid, no_git=False):
+    """Finish the ticket. A blocked ticket is first moved to inprogress, so
+    finishing it is the transitions blocked → inprogress → done, each with
+    its own commit."""
+    fm, _ = load_ticket(t, slug)
+    if fm["state"] == "blocked":
+        unblock(t, slug, sid, no_git)
+    fm, body = finish_target(t, slug, sid)
+    move(t, slug, fm, body, "done", sid, no_git, "done", ref=work_ref(t),
+         drop_from_ledger=True)
     out(f"done {slug} to done/{slug}.md; removed it from the ledger")
 
 
 def block(t, slug, summary, note, sid):
     fm, body = finish_target(t, slug, sid)
-    set_state(fm, body, "blocked")
+    set_state(fm, body, "blocked", sid)
     body = insert_blocked(body, summary, note)
     moved = {}
     with Lock(t):
@@ -622,7 +797,7 @@ def block(t, slug, summary, note, sid):
 
 def release(t, slug, sid):
     fm, body = finish_target(t, slug, sid)
-    set_state(fm, body, "backlog", drop_session=True)
+    set_state(fm, body, "backlog", sid)
     moved = {}
     with Lock(t):
         old, new = write_ticket(t, slug, fm, body)
@@ -640,7 +815,7 @@ def fix_links(t, moved=None):
     before; ticket links (a bare slug or a slug path) then follow the
     target file's current location. Idempotent; run after every transition
     that moves files. `moved` maps a ticket file's new path to its previous
-    directory.
+    directory. Returns the files it rewrote.
     """
     moved = moved or {}
     loc = {}  # slug -> the subdir the file sits in ('' is the root)
@@ -679,6 +854,7 @@ def fix_links(t, moved=None):
 
         return LINK_RE.sub(ticket_repl, text)
 
+    changed = []
     for path, _ in files:
         with open(path) as f:
             text = f.read()
@@ -686,6 +862,8 @@ def fix_links(t, moved=None):
         if new != text:
             with open(path, "w") as f:
                 f.write(new)
+            changed.append(path)
+    return changed
 
 
 # ------------------------------------------------------------------ lint
@@ -731,11 +909,11 @@ def lint_problems(t):
         if state_dir(st) != sub:
             where = sub or "the root"
             problems.append(f"{slug}: state {st} but the file sits in {where}")
-        sess = fm.get("session")
-        if st == "backlog" and sess:
-            problems.append(f"{slug}: backlog carries no session")
-        if st in ("inprogress", "blocked", "done") and not sess:
+        ids = sessions(fm)
+        if st in ("inprogress", "blocked", "done") and not ids:
             problems.append(f"{slug}: {st} requires a session")
+        for dup in sorted({s for s in ids if ids.count(s) > 1}):
+            problems.append(f"{slug}: session lists {dup} more than once")
         if st == "blocked" and blocked_sections(body) == 0:
             problems.append(f"{slug}: blocked but the body has no ## Blocked "
                             f"section")
@@ -885,7 +1063,7 @@ def where(t, slug):
     fm, _ = load_ticket(t, slug)
     if fm["state"] == "inprogress":
         return None, (f"no worktree binds {slug}; it is claimed by session "
-                      f"{fm.get('session')}")
+                      f"{owner(fm)}")
     return None, f"{slug} is {fm['state']}; no worktree binds it"
 
 
@@ -992,7 +1170,7 @@ def stop_check():
                 fm, _ = parse_ticket(os.path.join(d, name))
             except SystemExit:
                 continue
-            if fm.get("state") == "inprogress" and fm.get("session") == sid:
+            if fm.get("state") == "inprogress" and owner(fm) == sid:
                 mine.append(name[:-3])
     if not mine:
         sys.exit(0)

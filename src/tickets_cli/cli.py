@@ -18,6 +18,14 @@ FLAG_TO_STATE = (("--backlog", "backlog"), ("--in-progress", "inprogress"),
 
 CONTEXT_SETTINGS = {"help_option_names": ["-h", "--help"]}
 
+SESSION_HELP = ("session id (default $CLAUDE_CODE_SESSION_ID; without one "
+                "the caller is `manual`, a human)")
+
+
+def slug_arg(ctx, param, value):
+    """Accept a slug as `foo`, `foo.md` or a path such as `blocked/foo.md`."""
+    return core.normalize_slug(value)
+
 
 @click.group(context_settings=CONTEXT_SETTINGS)
 def cli():
@@ -50,9 +58,8 @@ def new(slug, title, depends):
 
 
 @cli.command()
-@click.argument("slug")
-@click.option("--session", default=None,
-              help="session id (default $CLAUDE_CODE_SESSION_ID)")
+@click.argument("slug", callback=slug_arg)
+@click.option("--session", default=None, help=SESSION_HELP)
 @click.option("--bind", "bind", flag_value=True, default=None,
               help="bind this worktree to the batch")
 @click.option("--no-bind", "bind", flag_value=False,
@@ -64,20 +71,26 @@ def take(slug, session, bind):
 
 
 @cli.command()
-@click.argument("slug")
-@click.option("--session", default=None,
-              help="session id (default $CLAUDE_CODE_SESSION_ID)")
-def done(slug, session):
-    """Finish the ticket."""
-    core.done(require(), slug, core.session_id(session))
+@click.argument("slug", callback=slug_arg)
+@click.option("--session", default=None, help=SESSION_HELP)
+@click.option("--no-git", "no_git", is_flag=True,
+              help="rewrite the files only; make no commit and no git checks")
+def done(slug, session, no_git):
+    """Finish the ticket.
+
+    A blocked ticket is moved to in-progress first, as its own commit, and
+    then finished. Run by a human (session `manual`) without --no-git, each
+    commit holds the ticket's staged changes with the state change, as
+    `ai(tickets): manual take <slug>` and `ai(tickets): manual done <slug>`.
+    """
+    core.done(require(), slug, core.session_id(session), no_git)
 
 
 @cli.command()
-@click.argument("slug")
+@click.argument("slug", callback=slug_arg)
 @click.argument("summary", nargs=-1, required=True)
 @click.option("--note", default=None, help="flesh out the ## Blocked section")
-@click.option("--session", default=None,
-              help="session id (default $CLAUDE_CODE_SESSION_ID)")
+@click.option("--session", default=None, help=SESSION_HELP)
 def block(slug, summary, note, session):
     """Block the ticket."""
     core.block(require(), slug, " ".join(summary), note,
@@ -85,9 +98,8 @@ def block(slug, summary, note, session):
 
 
 @cli.command()
-@click.argument("slug")
-@click.option("--session", default=None,
-              help="session id (default $CLAUDE_CODE_SESSION_ID)")
+@click.argument("slug", callback=slug_arg)
+@click.option("--session", default=None, help=SESSION_HELP)
 def release(slug, session):
     """Give the ticket back to backlog."""
     core.release(require(), slug, core.session_id(session))
@@ -112,7 +124,7 @@ def ledger():
 
 
 @cli.command()
-@click.argument("slug")
+@click.argument("slug", callback=slug_arg)
 def where(slug):
     """Find the worktree working the ticket."""
     t = require()
