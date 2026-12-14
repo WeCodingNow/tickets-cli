@@ -33,6 +33,8 @@ STATE_DIR = {"backlog": "", "inprogress": "in-progress",
 SUBDIRS = ("", "in-progress", "blocked", "done")
 SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
 PROTECTED_BRANCHES = ("main", "master")
+# The longest reason `block` accepts for the `### BLOCKED: <reason>` heading.
+MAX_REASON = 120
 
 # The human-facing section title of each state, and the key naming the
 # state in `list --json` output.
@@ -40,13 +42,25 @@ STATE_TITLE = {"backlog": "Backlog", "inprogress": "In progress",
                "blocked": "Blocked", "done": "Done"}
 
 
-def die(msg, code=1) -> NoReturn:
-    print(f"{PROG}: {msg}", file=sys.stderr)
+# Set by commands run with `--json`: refusals print one JSON object on
+# stdout instead of a message on stderr, and `out` stays silent so stdout
+# carries that object (or the command's result) alone.
+JSON_MODE = False
+
+
+def die(msg, code=1, kind="error", **detail) -> NoReturn:
+    """Refuse and exit. Plain mode prints `msg` on stderr; JSON mode prints
+    `{"error": kind, "message": msg, **detail}` on stdout."""
+    if JSON_MODE:
+        print(json.dumps({"error": kind, "message": msg, **detail}))
+    else:
+        print(f"{PROG}: {msg}", file=sys.stderr)
     sys.exit(code)
 
 
 def out(msg):
-    print(msg)
+    if not JSON_MODE:
+        print(msg)
 
 
 # ---------------------------------------------------------------- paths
@@ -105,6 +119,17 @@ def require_tickets():
 
 def state_dir(state):
     return STATE_DIR.get(state, "")
+
+
+def ticket_files(t, subdirs=SUBDIRS):
+    """(subdir, file name) of every ticket file in the given subdirectories,
+    one subdirectory after another; the ledger is not a ticket file."""
+    for sub in subdirs:
+        d = os.path.join(t, sub)
+        if os.path.isdir(d):
+            for n in os.listdir(d):
+                if n.endswith(".md") and n != "TODO.md":
+                    yield sub, n
 
 
 def ticket_path(t, slug, state="backlog"):
@@ -390,15 +415,76 @@ def load_ticket(t, slug):
     return fm, body
 
 
-def blocked_sections(body):
-    """Count ### subsections under ## Blocked."""
-    in_sec, n = False, 0
+BLOCK_HEAD = re.compile(r"^### BLOCKED: \S.*$")
+RESOLVED_HEAD = re.compile(r"^#### RESOLVED: \S.*$")
+TASK_OPEN = re.compile(r"^\s*[-*+]\s+\[ \]\s*(.*)$")
+FENCE = re.compile(r"^\s*(`{3,}|~{3,})")
+
+
+def blocked_section(body):
+    """The lines under the `## Blocked` heading, up to the next `## `."""
+    in_sec = False
     for line in body:
         if line.startswith("## "):
-            in_sec = line.strip() == "## Blocked"
-        elif in_sec and line.startswith("### "):
-            n += 1
-    return n
+            in_sec = line.rstrip() == "## Blocked"
+        elif in_sec:
+            yield line.rstrip()
+
+
+def blocks(body):
+    """The blocks under `## Blocked`, in order. Each is a dict: `heading`
+    (the `###` line), `valid` (it reads `### BLOCKED: <reason>`) and
+    `resolved` (a `#### RESOLVED: <explanation>` heading follows it before
+    the next block)."""
+    found = []
+    for line in blocked_section(body):
+        if line.startswith("### "):
+            found.append({"heading": line, "resolved": False,
+                          "valid": bool(BLOCK_HEAD.match(line))})
+        elif found and RESOLVED_HEAD.match(line):
+            found[-1]["resolved"] = True
+    return found
+
+
+def unresolved_blocks_message(slug, body):
+    """Why a blocked ticket cannot move out of `blocked`, or None when every
+    block carries its resolution."""
+    found = blocks(body)
+    form = ("Under `## Blocked`, give every `### BLOCKED: <short reason>` "
+            "block a `#### RESOLVED: <short explanation of the resolution>` "
+            "subsection and keep the block's text, then try again.")
+    if not found:
+        return (f"{slug} is blocked but its body has no `### BLOCKED: "
+                f"<short reason>` block to show as resolved. {form}")
+    open_ = [b["heading"] for b in found
+             if not (b["valid"] and b["resolved"])]
+    if not open_:
+        return None
+    return (f"{slug} has blocks without a resolution: "
+            f"{'; '.join(open_)}. {form}")
+
+
+def outside_fences(body):
+    """The lines of `body` that are not inside a fenced code block, fence
+    lines excluded. A fence closes on a marker of the same character that
+    is at least as long as the opening one."""
+    fence = None
+    for line in body:
+        m = FENCE.match(line)
+        if fence is None:
+            if m:
+                fence = m.group(1)
+            else:
+                yield line
+        elif m and m.group(1)[0] == fence[0] and len(m.group(1)) >= len(fence):
+            fence = None
+
+
+def unchecked_tasks(body):
+    """The text of every unchecked markdown task (`- [ ]`) outside fenced
+    code blocks."""
+    return [m.group(1).strip()
+            for m in map(TASK_OPEN.match, outside_fences(body)) if m]
 
 
 def set_state(fm, body, state, session, ref=None):
@@ -422,22 +508,46 @@ def set_state(fm, body, state, session, ref=None):
     return fm, body
 
 
+def line_index(body, prefix, start=0, default=None):
+    """Index of the first line at or after `start` beginning with `prefix`,
+    else `default`."""
+    return next((i for i in range(start, len(body))
+                 if body[i].startswith(prefix)), default)
+
+
+def blank_before(lines):
+    """A blank line to separate `lines` from what follows, when they do not
+    already end in one."""
+    return [""] if lines and lines[-1].strip() else []
+
+
 def insert_blocked(body, summary, note):
-    sec = ["## Blocked", "", f"### {summary}", "",
+    """Add a `### BLOCKED: <summary>` block to the `## Blocked` section,
+    creating the section (before `## Artifacts`, else at the end) when the
+    ticket has none. Blocks resolved earlier stay where they are."""
+    sub = [f"### BLOCKED: {summary}", "",
            note or "Describe what is needed, from whom, and how to tell it "
                    "is resolved.", ""]
-    for i, line in enumerate(body):
-        if line.startswith("## Artifacts"):
-            return body[:i] + sec + body[i:]
-    padded = body + ([""] if body and body[-1].strip() else [])
-    return padded + sec
+    start = line_index(body, "## Blocked")
+    if start is not None:
+        end = line_index(body, "## ", start + 1, len(body))
+        head = body[:end]
+        return head + blank_before(head) + sub + body[end:]
+    sec = ["## Blocked", ""] + sub
+    at = line_index(body, "## Artifacts", 0, len(body))
+    head = body[:at]
+    return head + blank_before(head) + sec + body[at:]
 
 
 # ---------------------------------------------------------------- ledger
 
 LEDGER_ENTRY = re.compile(r"^- \[([^\]]+)\]\(([^)]+)\)(?:\s*·\s*\S+)?\s*$")
-LINK_RE = re.compile(r"\]\(([\w./-]+\.md)(#[^)\s]*)?\)")
-EXT_LINK_RE = re.compile(r"\]\((\.\./[^)#\s]*)(#[^)\s]*)?\)")
+# Markdown inline links: group 1 is the path, group 2 the `#anchor` and
+# group 3 the ` "title"`, both empty when absent. fix_links carries them
+# over unchanged.
+LINK_RE = re.compile(r'\]\(([\w./-]+\.md)((?:#[^)\s]*)?)((?:\s+"[^"]*")?)\)')
+EXT_LINK_RE = re.compile(
+    r'\]\((\.\./[^)#\s]*)((?:#[^)\s]*)?)((?:\s+"[^"]*")?)\)')
 
 
 def read_ledger(t):
@@ -594,9 +704,44 @@ def parse_new(t, slug, title, depends):
     return fm, body
 
 
+def refuse_unresolved(slug, s, body):
+    """Refuse taking `slug` when its batch member `s`, blocked, still has
+    blocks without a resolution."""
+    msg = unresolved_blocks_message(s, body)
+    if msg:
+        die(f"cannot take {slug}: {msg}", kind="unresolved-blocks", ticket=s)
+
+
+def refuse_waits(slug, waits):
+    """Refuse taking `slug` while batch members are held by other sessions;
+    `waits` pairs each with its owner."""
+    if waits:
+        w = ", ".join(f"{s} (session {sess or '?'})" for s, sess in waits)
+        die(f"cannot take {slug}: unfinished dependencies held by other "
+            f"sessions — {w}; wait for them or ask the human if they look "
+            f"dead")
+
+
+def refuse_empty_batch(t, slug, order):
+    """Refuse taking `slug` when `order`, the batch, is empty: the ticket is
+    done, or already inprogress under this session."""
+    if order:
+        return
+    fm, _ = load_ticket(t, slug)
+    if fm["state"] == "done":
+        die(f"{slug} is done; follow-up work becomes a new ticket")
+    die(f"{slug} is already inprogress under this session")
+
+
+def require_dependency(t, slug, dep):
+    """Refuse when `slug` depends on a ticket that has no file."""
+    if find_ticket(t, dep) is None:
+        die(f"{slug} depends on a missing ticket: {dep}")
+
+
 def batch(t, slug, sid):
     """Collect the ticket and its unfinished dependencies, transitively."""
-    seen, order, waits, chain = set(), [], [], [slug]
+    seen, order, waits = set(), [], []
 
     def visit(s):
         if s in seen:
@@ -604,36 +749,22 @@ def batch(t, slug, sid):
         seen.add(s)
         fm, body = load_ticket(t, s)
         st = fm["state"]
+        if st == "inprogress":
+            if owner(fm) != sid:
+                waits.append((s, owner(fm)))
+            return
         if st == "done":
             return
-        if st == "inprogress":
-            if owner(fm) == sid:
-                return
-            waits.append((s, owner(fm)))
-            return
-        if st == "blocked" and blocked_sections(body):
-            die(f"cannot take {slug}: {s} is blocked with unresolved "
-                f"blocks; resolve them first (remove their sections from "
-                f"the body), or wait")
+        if st == "blocked":
+            refuse_unresolved(slug, s, body)
         order.append(s)
-        chain.append(s)
         for d in fm.get("depends", []):
-            if find_ticket(t, d) is None:
-                die(f"{s} depends on a missing ticket: {d}")
+            require_dependency(t, s, d)
             visit(d)
-        chain.pop()
 
     visit(slug)
-    if waits:
-        w = ", ".join(f"{s} (session {sess or '?'})" for s, sess in waits)
-        die(f"cannot take {slug}: unfinished dependencies held by other "
-            f"sessions — {w}; wait for them or ask the human if they look "
-            f"dead")
-    if not order:
-        fm, _ = load_ticket(t, slug)
-        if fm["state"] == "done":
-            die(f"{slug} is done; follow-up work becomes a new ticket")
-        die(f"{slug} is already inprogress under this session")
+    refuse_waits(slug, waits)
+    refuse_empty_batch(t, slug, order)
     return order
 
 
@@ -675,6 +806,7 @@ def take(t, slug, sid, bind):
         out(f"took {slug} with batch: {', '.join(s for s in order if s != slug)}")
     else:
         out(f"took {slug}")
+    return order
 
 
 def write_context_rule(t, order):
@@ -710,15 +842,31 @@ def finish_target(t, slug, sid):
     return fm, body
 
 
-def drop_blocked(body):
-    """The body without its `## Blocked` section."""
-    kept, skipping = [], False
-    for line in body:
-        if line.startswith("## "):
-            skipping = line.strip() == "## Blocked"
-        if not skipping:
-            kept.append(line)
-    return kept
+def write_transition(t, slug, fm, body, drop_from_ledger):
+    """Write the ticket file in its new state and, for `drop_from_ledger`,
+    remove its ledger entry. Returns the touched paths and the `moved` map
+    `fix_links` takes."""
+    paths, moved = {os.path.join(t, "TODO.md")}, {}
+    with Lock(t):
+        old, new = write_ticket(t, slug, fm, body)
+        paths |= {old, new}
+        note_move(moved, old, new)
+        if drop_from_ledger:
+            entries, _, _ = read_ledger(t)
+            write_ledger(t, [e for e in entries if e["slug"] != slug])
+    return paths, moved
+
+
+def commit_manual(t, repo, dirty, message, paths, rewritten):
+    """Commit a human's transition. Links rewritten in a file that already
+    had uncommitted changes stay in the worktree: committing the file would
+    commit those changes too."""
+    left = [p for p in rewritten if p in dirty]
+    if left:
+        out("links rewritten in files with uncommitted changes, left "
+            "uncommitted: " + ", ".join(os.path.relpath(p, t) for p in left))
+    paths |= {p for p in rewritten if p not in dirty}
+    commit_paths(t, repo, message, sorted(paths))
 
 
 def move(t, slug, fm, body, state, sid, no_git, verb, ref=None,
@@ -732,67 +880,88 @@ def move(t, slug, fm, body, state, sid, no_git, verb, ref=None,
     repo, dirty = check_manual_edits(t, slug, fm) \
         if manual and not no_git else (None, {})
     set_state(fm, body, state, sid, ref=ref)
-    todo = os.path.join(t, "TODO.md")
-    paths, moved = {todo}, {}
-    with Lock(t):
-        old, new = write_ticket(t, slug, fm, body)
-        paths |= {old, new}
-        note_move(moved, old, new)
-        if drop_from_ledger:
-            entries, _, _ = read_ledger(t)
-            entries = [e for e in entries if e["slug"] != slug]
-            write_ledger(t, entries)
+    paths, moved = write_transition(t, slug, fm, body, drop_from_ledger)
     rewritten = [p for p in fix_links(t, moved) if p not in paths]
     if no_git:
         return
-    if not manual:
+    if manual:
+        commit_manual(t, repo, dirty, f"manual {verb} {slug}", paths,
+                      rewritten)
+    else:
         commit(t, f"{verb} {slug}", sorted(paths))
-        return
-    # Links rewritten in a file that already had uncommitted changes stay in
-    # the worktree: committing the file would commit those changes too.
-    left = [p for p in rewritten if p in dirty]
-    if left:
-        out("links rewritten in files with uncommitted changes, left "
-            "uncommitted: " + ", ".join(os.path.relpath(p, t) for p in left))
-    paths |= {p for p in rewritten if p not in dirty}
-    commit_paths(t, repo, f"manual {verb} {slug}", sorted(paths))
 
 
 def unblock(t, slug, sid, no_git):
     """blocked → inprogress for this ticket alone, without its dependency
-    batch. A human decides that the blocks are resolved; any other session
-    must have removed the `## Blocked` subsections already."""
+    batch. Every block under `## Blocked` must carry its `#### RESOLVED:`
+    subsection; the section stays in the body as the ticket's history."""
     fm, body = load_ticket(t, slug)
-    if blocked_sections(body) and sid != MANUAL:
-        die(f"{slug} is blocked with unresolved blocks; resolve them first "
-            f"(remove their sections from the body), or wait")
-    move(t, slug, fm, drop_blocked(body), "inprogress", sid, no_git,
+    msg = unresolved_blocks_message(slug, body)
+    if msg:
+        die(msg, kind="unresolved-blocks", ticket=slug)
+    move(t, slug, fm, body, "inprogress", sid, no_git,
          "take", ref=work_ref(t))
 
 
-def done(t, slug, sid, no_git=False):
-    """Finish the ticket. A blocked ticket is first moved to inprogress, so
-    finishing it is the transitions blocked → inprogress → done, each with
-    its own commit."""
-    fm, _ = load_ticket(t, slug)
+UNRESOLVED_TASKS_HINT = (
+    "Seems like the following tickets have unresolved TODOs. Make sure to "
+    "close them all (`- [x]`) and give every task that is closed but not "
+    "done a `CANCELLED: ` explanation (`- [x] CANCELLED: <why>`); to finish "
+    "anyway, pass --forced/-f.")
+
+
+def refuse_unchecked_tasks(slug, tasks):
+    """Refuse finishing `slug` while its body holds unchecked tasks."""
+    listing = "\n".join([f"- {slug}"] + [f"    - [ ] {x}" for x in tasks])
+    die(f"cannot finish {slug}: {UNRESOLVED_TASKS_HINT}\n{listing}",
+        kind="unresolved-tasks",
+        tickets=[{"slug": slug, "tasks": tasks}])
+
+
+def done(t, slug, sid, no_git=False, forced=False):
+    """Finish the ticket. Unchecked tasks (`- [ ]`) in the body refuse the
+    finish unless `forced`. A blocked ticket is first moved to inprogress,
+    so finishing it is the transitions blocked → inprogress → done, each
+    with its own commit. Returns what the command reports."""
+    fm, body = load_ticket(t, slug)
+    tasks = unchecked_tasks(body)
+    if tasks and not forced:
+        refuse_unchecked_tasks(slug, tasks)
     if fm["state"] == "blocked":
         unblock(t, slug, sid, no_git)
     fm, body = finish_target(t, slug, sid)
     move(t, slug, fm, body, "done", sid, no_git, "done", ref=work_ref(t),
          drop_from_ledger=True)
     out(f"done {slug} to done/{slug}.md; removed it from the ledger")
+    return {"slug": slug, "state": "done", "file": f"done/{slug}.md",
+            "forced": forced, "unchecked": len(tasks)}
+
+
+def block_reason(summary):
+    """The reason as one short line, or a refusal: it becomes the heading
+    `### BLOCKED: <reason>`."""
+    reason = " ".join(summary.split())
+    if not reason:
+        die("a block needs a reason: give a short one, what the ticket is "
+            "waiting on", kind="missing-reason")
+    if len(reason) > MAX_REASON:
+        die(f"the reason is {len(reason)} characters; keep it under "
+            f"{MAX_REASON} as the `### BLOCKED: <short reason>` heading and "
+            f"put the detail in --note", kind="reason-too-long")
+    return reason
 
 
 def block(t, slug, summary, note, sid):
+    reason = block_reason(summary)
     fm, body = finish_target(t, slug, sid)
     set_state(fm, body, "blocked", sid)
-    body = insert_blocked(body, summary, note)
+    body = insert_blocked(body, reason, note)
     moved = {}
     with Lock(t):
         old, new = write_ticket(t, slug, fm, body)
         note_move(moved, old, new)
     fix_links(t, moved)
-    commit(t, f"block {slug} on {summary}", sorted({old, new}))
+    commit(t, f"block {slug} on {reason}", sorted({old, new}))
 
 
 def release(t, slug, sid):
@@ -808,6 +977,33 @@ def release(t, slug, sid):
         f"done")
 
 
+def relink(m, dst, src):
+    """The link `m` matched, pointed at `dst` as seen from directory `src`;
+    the anchor and the title stay."""
+    return f"]({os.path.relpath(dst, src)}{m.group(2)}{m.group(3)})"
+
+
+def rewrite_links(t, loc, text, path, old_dir):
+    """`text` of the file at `path` with its links resolving from where the
+    file sits now: `../` links are re-expressed from `old_dir`, the
+    directory the file lived in before it moved (None when it did not), and
+    ticket links follow `loc`, slug → the subdirectory of its file."""
+    src = os.path.dirname(path)
+    if old_dir:
+        text = EXT_LINK_RE.sub(
+            lambda m: relink(
+                m, os.path.normpath(os.path.join(old_dir, m.group(1))), src),
+            text)
+
+    def ticket_repl(m):
+        slug = m.group(1).split("/")[-1][:-3]
+        if slug not in loc:
+            return m.group(0)
+        return relink(m, os.path.join(t, loc[slug], slug + ".md"), src)
+
+    return LINK_RE.sub(ticket_repl, text)
+
+
 def fix_links(t, moved=None):
     """Rewrite links in every active ticket file and the ledger so they
     resolve from the file's current directory. `../` links in a file that
@@ -818,47 +1014,15 @@ def fix_links(t, moved=None):
     directory. Returns the files it rewrote.
     """
     moved = moved or {}
-    loc = {}  # slug -> the subdir the file sits in ('' is the root)
-    for sub in SUBDIRS:
-        d = os.path.join(t, sub) if sub else t
-        if os.path.isdir(d):
-            for n in os.listdir(d):
-                if n.endswith(".md") and n != "TODO.md":
-                    loc[n[:-3]] = sub
+    loc = {n[:-3]: sub for sub, n in ticket_files(t)}
     todo = os.path.join(t, "TODO.md")
-    files = [(todo, "")] if os.path.exists(todo) else []
-    for sub in SUBDIRS:
-        d = os.path.join(t, sub) if sub else t
-        if not os.path.isdir(d):
-            continue
-        files += [(os.path.join(d, n), sub) for n in os.listdir(d)
-                  if n.endswith(".md") and n != "TODO.md"]
-
-    def rewrite(text, path):
-        src = os.path.dirname(path)
-        old_dir = moved.get(path)
-        if old_dir:
-            def ext_repl(m):
-                dst = os.path.normpath(os.path.join(old_dir, m.group(1)))
-                return f"]({os.path.relpath(dst, src)}{m.group(2) or ''})"
-
-            text = EXT_LINK_RE.sub(ext_repl, text)
-
-        def ticket_repl(m):
-            slug = m.group(1).split("/")[-1][:-3]
-            if slug not in loc:
-                return m.group(0)
-            dst = ticket_path(t, slug) if loc[slug] == "" \
-                else os.path.join(t, loc[slug], slug + ".md")
-            return f"]({os.path.relpath(dst, src)}{m.group(2) or ''})"
-
-        return LINK_RE.sub(ticket_repl, text)
-
+    paths = [todo] if os.path.exists(todo) else []
+    paths += [os.path.join(t, sub, n) for sub, n in ticket_files(t)]
     changed = []
-    for path, _ in files:
+    for path in paths:
         with open(path) as f:
             text = f.read()
-        new = rewrite(text, path)
+        new = rewrite_links(t, loc, text, path, moved.get(path))
         if new != text:
             with open(path, "w") as f:
                 f.write(new)
@@ -875,67 +1039,88 @@ def title_of(body):
     return None
 
 
-def lint_problems(t):
-    """The lint violations of the store, as human-readable strings; an
-    empty list means clean."""
-    v = tool_version()
-    major = v.split(".")[0]
-    problems = []
+def malformed_block_problems(slug, found):
+    """One lint line per block heading that is not `### BLOCKED: <reason>`."""
+    return [f"{slug}: block heading `{b['heading']}` is not "
+            f"`### BLOCKED: <reason>`" for b in found if not b["valid"]]
 
-    names = []
-    for sub in SUBDIRS:
-        d = os.path.join(t, sub) if sub else t
-        if not os.path.isdir(d):
-            continue
-        for n in os.listdir(d):
-            if n.endswith(".md") and n != "TODO.md":
-                names.append((sub, n))
-    names.sort()
-    slugs = {n[:-3] for _, n in names}
-    fms = {}
-    for sub, name in names:
-        slug = name[:-3]
-        p = os.path.join(t, sub, name) if sub else os.path.join(t, name)
-        try:
-            fm, body = parse_ticket(p)
-        except SystemExit:
-            problems.append(f"{slug}: unreadable frontmatter")
-            continue
-        fms[slug] = (fm, body)
-        if fm.get("state") not in STATES:
-            problems.append(f"{slug}: bad state {fm.get('state')!r}")
-            continue
-        st = fm["state"]
-        if state_dir(st) != sub:
-            where = sub or "the root"
-            problems.append(f"{slug}: state {st} but the file sits in {where}")
-        ids = sessions(fm)
-        if st in ("inprogress", "blocked", "done") and not ids:
-            problems.append(f"{slug}: {st} requires a session")
-        for dup in sorted({s for s in ids if ids.count(s) > 1}):
-            problems.append(f"{slug}: session lists {dup} more than once")
-        if st == "blocked" and blocked_sections(body) == 0:
-            problems.append(f"{slug}: blocked but the body has no ## Blocked "
-                            f"section")
-        if st != "blocked" and blocked_sections(body):
-            problems.append(f"{slug}: carries a ## Blocked section while {st}")
-        if fm.get("title") != title_of(body):
-            problems.append(f"{slug}: the H1 does not equal the title")
-        for field in ("taken-at", "done-at"):
-            ref = fm.get(field)
-            if ref and not re.fullmatch(r"[0-9a-f]{7,40}", ref):
-                problems.append(f"{slug}: {field} is not a commit hash: {ref}")
-        ver = fm.get("tickets-version")
-        if not ver:
-            problems.append(f"{slug}: no tickets-version stamp")
-        elif ver.split(".")[0] != major:
-            problems.append(f"{slug}: stamped {ver}, tool is {v}; migration "
-                            f"needed")
-        for d in fm.get("depends", []):
-            if find_ticket(t, d) is None:
-                problems.append(f"{slug}: depends on a missing ticket: {d}")
-            if d == slug:
-                problems.append(f"{slug}: depends on itself")
+
+def block_problems(slug, st, body):
+    """The lint violations of the blocks in a ticket of state `st`: a
+    blocked ticket has an unresolved block, any other ticket has none, and
+    every block heading reads `### BLOCKED: <reason>`."""
+    found = blocks(body)
+    open_ = [b["heading"] for b in found if not b["resolved"]]
+    problems = malformed_block_problems(slug, found)
+    if st == "blocked" and not open_:
+        problems.append(f"{slug}: blocked, but `## Blocked` has no "
+                        f"unresolved `### BLOCKED: <reason>` block")
+    if st != "blocked" and open_:
+        problems.append(f"{slug}: {st}, but `## Blocked` has unresolved "
+                        f"blocks: {'; '.join(open_)}")
+    return problems
+
+
+def placement_problems(slug, sub, st):
+    """The ticket file sits in the directory its state maps to."""
+    if state_dir(st) == sub:
+        return []
+    return [f"{slug}: state {st} but the file sits in {sub or 'the root'}"]
+
+
+def session_problems(slug, st, fm):
+    """Tickets worked on carry a session list without repeated ids."""
+    ids = sessions(fm)
+    problems = []
+    if st in ("inprogress", "blocked", "done") and not ids:
+        problems.append(f"{slug}: {st} requires a session")
+    problems += [f"{slug}: session lists {dup} more than once"
+                 for dup in sorted({s for s in ids if ids.count(s) > 1})]
+    return problems
+
+
+def stamp_problems(slug, fm, v):
+    """`taken-at` and `done-at` are commit hashes; the version stamp is
+    present and has the tool's major version `v`."""
+    problems = [f"{slug}: {field} is not a commit hash: {fm[field]}"
+                for field in ("taken-at", "done-at")
+                if fm.get(field) and
+                not re.fullmatch(r"[0-9a-f]{7,40}", fm[field])]
+    ver = fm.get("tickets-version")
+    if not ver:
+        problems.append(f"{slug}: no tickets-version stamp")
+    elif ver.split(".")[0] != v.split(".")[0]:
+        problems.append(f"{slug}: stamped {ver}, tool is {v}; migration "
+                        f"needed")
+    return problems
+
+
+def depends_problems(t, slug, fm):
+    """Every dependency has a ticket file and is not the ticket itself."""
+    problems = []
+    for d in fm.get("depends", []):
+        if find_ticket(t, d) is None:
+            problems.append(f"{slug}: depends on a missing ticket: {d}")
+        if d == slug:
+            problems.append(f"{slug}: depends on itself")
+    return problems
+
+
+def ticket_problems(t, slug, sub, fm, body, v):
+    """The lint violations of one parsed ticket of valid state."""
+    st = fm["state"]
+    problems = placement_problems(slug, sub, st)
+    problems += session_problems(slug, st, fm)
+    problems += block_problems(slug, st, body)
+    if fm.get("title") != title_of(body):
+        problems.append(f"{slug}: the H1 does not equal the title")
+    return problems + stamp_problems(slug, fm, v) + \
+        depends_problems(t, slug, fm)
+
+
+def cycle_problems(fms, slugs):
+    """One line per dependency cycle found walking `depends`."""
+    problems, visited = [], set()
 
     def visit(slug, stack):
         if slug in stack:
@@ -945,49 +1130,103 @@ def lint_problems(t):
         if slug in visited:
             return
         visited.add(slug)
-        fm = fms.get(slug, ({}, []))[0]
-        for d in fm.get("depends", []):
+        for d in state_fm(fms, slug).get("depends", []):
             if d in slugs:
                 visit(d, stack + [slug])
 
-    visited = set()
-    for slug in slugs:
+    for slug in sorted(slugs):
         visit(slug, [])
+    return problems
 
-    todo = os.path.join(t, "TODO.md")
-    with open(todo) as f:
-        todo_text = f.read()
+
+def state_fm(fms, slug):
+    """The frontmatter of `slug` among the parsed tickets `fms`, empty for a
+    ticket that did not parse."""
+    return fms.get(slug, ({}, []))[0]
+
+
+def todo_stamp_problems(todo_text, v):
+    """TODO.md carries the version stamp with the tool's major version."""
     m = re.search(r"^tickets-version:\s*(\S+)", todo_text, re.M)
     if not m:
-        problems.append("TODO.md: no tickets-version stamp")
-    elif m.group(1).split(".")[0] != major:
-        problems.append(f"TODO.md: stamped {m.group(1)}, tool is {v}; "
-                        f"migration needed")
-    entries, lines, stray = read_ledger(t)
+        return ["TODO.md: no tickets-version stamp"]
+    if m.group(1).split(".")[0] != v.split(".")[0]:
+        return [f"TODO.md: stamped {m.group(1)}, tool is {v}; migration "
+                f"needed"]
+    return []
+
+
+def entry_problems(t, fms, e):
+    """The lint violations of one ledger entry `e`: it names a ticket that
+    exists, links to the file where it sits, and is not done."""
+    slug = e["slug"]
+    p = find_ticket(t, slug)
+    if p is None:
+        return [f"TODO.md: entry {slug} has no ticket file"]
+    if e["file"] != os.path.relpath(p, t):
+        return [f"TODO.md: entry {slug} links to {e['file']}, the file sits "
+                f"at {os.path.relpath(p, t)}"]
+    if state_fm(fms, slug).get("state") == "done":
+        return [f"TODO.md: {slug} is done; done tickets leave the ledger"]
+    return []
+
+
+def missing_entry_problems(fms, slugs, seen):
+    """Every ticket that is not done appears in the ledger; `seen` lists the
+    slugs of its entries."""
+    return [f"TODO.md: {slug} is missing from the ledger" for slug in slugs
+            if state_fm(fms, slug).get("state") != "done"
+            and slug not in seen]
+
+
+def ledger_problems(t, fms, slugs, v):
+    """The lint violations of TODO.md."""
+    with open(os.path.join(t, "TODO.md")) as f:
+        todo_text = f.read()
+    entries, _, stray = read_ledger(t)
+    seen = [e["slug"] for e in entries]
+    problems = todo_stamp_problems(todo_text, v)
     if stray:
         problems.append(f"TODO.md: stray content outside ## Open: {stray}")
-    seen_slugs = []
     for e in entries:
-        seen_slugs.append(e["slug"])
-        p = find_ticket(t, e["slug"])
-        if p is None:
-            problems.append(f"TODO.md: entry {e['slug']} has no ticket file")
-        elif e["file"] != os.path.relpath(p, t):
-            problems.append(f"TODO.md: entry {e['slug']} links to "
-                            f"{e['file']}, the file sits at "
-                            f"{os.path.relpath(p, t)}")
-        elif fms.get(e["slug"], ({}, []))[0].get("state") == "done":
-            problems.append(f"TODO.md: {e['slug']} is done; done tickets "
-                            f"leave the ledger")
-    for slug in slugs:
-        if fms.get(slug, ({}, []))[0].get("state") != "done" \
-                and slug not in seen_slugs:
-            problems.append(f"TODO.md: {slug} is missing from the ledger")
-    if len(seen_slugs) != len(set(seen_slugs)):
+        problems += entry_problems(t, fms, e)
+    problems += missing_entry_problems(fms, slugs, seen)
+    if len(seen) != len(set(seen)):
         problems.append("TODO.md: a ticket appears more than once")
     if "## Open" not in todo_text:
         problems.append("TODO.md: missing the ## Open section")
     return problems
+
+
+def try_parse(path):
+    """`parse_ticket`, or None when the file does not parse."""
+    try:
+        return parse_ticket(path)
+    except SystemExit:
+        return None
+
+
+def lint_problems(t):
+    """The lint violations of the store, as human-readable strings; an
+    empty list means clean."""
+    v = tool_version()
+    names = sorted(ticket_files(t))
+    slugs = {n[:-3] for _, n in names}
+    problems, fms = [], {}
+    for sub, name in names:
+        slug = name[:-3]
+        parsed = try_parse(os.path.join(t, sub, name))
+        if parsed is None:
+            problems.append(f"{slug}: unreadable frontmatter")
+            continue
+        fms[slug] = parsed
+        fm, body = parsed
+        if fm.get("state") not in STATES:
+            problems.append(f"{slug}: bad state {fm.get('state')!r}")
+            continue
+        problems += ticket_problems(t, slug, sub, fm, body, v)
+    return (problems + cycle_problems(fms, slugs)
+            + ledger_problems(t, fms, slugs, v))
 
 
 # --------------------------------------------------------------- ledger
@@ -1034,6 +1273,70 @@ def regenerate_ledger(t):
         with open(todo, "w") as f:
             f.write(new)
     commit(t, "regenerate ledger", [os.path.join(t, "TODO.md")])
+
+
+# ---------------------------------------------------------------- clean
+
+def referenced_slugs(fm, body):
+    """The slugs a ticket names through its `depends` frontmatter or a
+    markdown link in its body."""
+    deps = fm.get("depends", [])
+    named = set([deps] if isinstance(deps, str) else deps)
+    return named | {m.group(1).split("/")[-1][:-3]
+                    for line in body for m in LINK_RE.finditer(line)}
+
+
+def done_referrers(t: str) -> dict[str, list[str]]:
+    """
+    Each done ticket slug mapped to the not-done tickets that refer to it,
+    through `depends` frontmatter or a markdown link in the body.
+    """
+    done_slugs = {n[:-3] for _, n in ticket_files(t, ("done",))}
+    active = [s for s in SUBDIRS if s != "done"]
+    refs: dict[str, list[str]] = {}
+    for sub, n in sorted(ticket_files(t, active),
+                         key=lambda sn: (SUBDIRS.index(sn[0]), sn[1])):
+        fm, body = parse_ticket(os.path.join(t, sub, n))
+        for s in referenced_slugs(fm, body) & done_slugs:
+            refs.setdefault(s, []).append(n[:-3])
+    return refs
+
+
+def delete_done(t, slugs):
+    """Delete the done tickets `slugs` in one commit that lists them."""
+    paths = [os.path.join(t, "done", s + ".md") for s in slugs]
+    for p in paths:
+        os.remove(p)
+    commit(t, "clean done\n\n" + "\n".join(f"- {s}" for s in slugs), paths)
+
+
+def warn_kept(refs, kept):
+    """Warn on stderr about each kept done ticket and the tickets that still
+    refer to it, per `refs`."""
+    for slug in kept:
+        print(f"{PROG}: warning: kept done ticket {slug}, still referred "
+              f"to by: {', '.join(refs[slug])}", file=sys.stderr)
+
+
+def clean(t: str) -> None:
+    """
+    Delete every done ticket that no not-done ticket refers to, in one
+    commit whose body lists the slugs. A done ticket referred to through
+    `depends` frontmatter or a body link is kept, and each kept ticket
+    gets a warning on stderr after the commit.
+    """
+    slugs = sorted(n[:-3] for _, n in ticket_files(t, ("done",)))
+    if not slugs:
+        out("nothing to clean: done/ holds no tickets")
+        return
+    refs = done_referrers(t)
+    kept = [s for s in slugs if s in refs]
+    doomed = sorted(set(slugs) - set(kept))
+    if doomed:
+        delete_done(t, doomed)
+    elif kept:
+        out("nothing to clean: every done ticket is still referred to")
+    warn_kept(refs, kept)
 
 
 # ---------------------------------------------------------------- where

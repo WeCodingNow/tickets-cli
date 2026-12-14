@@ -7,6 +7,7 @@ were given on the command line, which click's typed options do not
 preserve.
 """
 
+import json
 import sys
 
 import click
@@ -57,6 +58,24 @@ def new(slug, title, depends):
     core.new(core.require_tickets(), slug, " ".join(title), depends)
 
 
+def json_option(fn):
+    """Add `--json`: refusals and the result print as JSON on stdout. The
+    flag is stored in `core.JSON_MODE` before the command runs."""
+    def set_mode(ctx, param, value):
+        core.JSON_MODE = value
+        return value
+
+    return click.option("--json", "as_json", is_flag=True, is_eager=True,
+                        callback=set_mode,
+                        help="print the result, or the refusal, as JSON")(fn)
+
+
+def emit(as_json, result):
+    """Print `result` as one JSON object in JSON mode."""
+    if as_json:
+        print(json.dumps(result))
+
+
 @cli.command()
 @click.argument("slug", callback=slug_arg)
 @click.option("--session", default=None, help=SESSION_HELP)
@@ -64,10 +83,13 @@ def new(slug, title, depends):
               help="bind this worktree to the batch")
 @click.option("--no-bind", "bind", flag_value=False,
               help="do not bind this worktree to the batch")
-def take(slug, session, bind):
+@json_option
+def take(slug, session, bind, as_json):
     """Claim the ticket and its dependency batch; binds by default only
-    in a linked worktree."""
-    core.take(require(), slug, core.session_id(session), bind)
+    in a linked worktree. A blocked ticket is taken only when every block
+    under `## Blocked` carries a `#### RESOLVED:` subsection."""
+    order = core.take(require(), slug, core.session_id(session), bind)
+    emit(as_json, {"slug": slug, "state": "inprogress", "batch": order})
 
 
 @cli.command()
@@ -75,26 +97,40 @@ def take(slug, session, bind):
 @click.option("--session", default=None, help=SESSION_HELP)
 @click.option("--no-git", "no_git", is_flag=True,
               help="rewrite the files only; make no commit and no git checks")
-def done(slug, session, no_git):
+@click.option("--forced", "-f", is_flag=True,
+              help="finish although the body has unchecked `- [ ]` tasks")
+@json_option
+def done(slug, session, no_git, forced, as_json):
     """Finish the ticket.
 
+    Refused while the body holds an unchecked task (`- [ ]`): close each
+    one, and mark a task that is closed but not done `CANCELLED: <why>`.
+    --forced finishes anyway.
+
     A blocked ticket is moved to in-progress first, as its own commit, and
-    then finished. Run by a human (session `manual`) without --no-git, each
-    commit holds the ticket's staged changes with the state change, as
-    `ai(tickets): manual take <slug>` and `ai(tickets): manual done <slug>`.
+    then finished; every block under `## Blocked` must carry its
+    `#### RESOLVED:` subsection. Run by a human (session `manual`) without
+    --no-git, each commit holds the ticket's staged changes with the state
+    change, as `ai(tickets): manual take <slug>` and
+    `ai(tickets): manual done <slug>`.
     """
-    core.done(require(), slug, core.session_id(session), no_git)
+    result = core.done(require(), slug, core.session_id(session), no_git,
+                       forced)
+    emit(as_json, result)
 
 
 @cli.command()
 @click.argument("slug", callback=slug_arg)
 @click.argument("summary", nargs=-1, required=True)
-@click.option("--note", default=None, help="flesh out the ## Blocked section")
+@click.option("--note", default=None, help="flesh out the block's text")
 @click.option("--session", default=None, help=SESSION_HELP)
-def block(slug, summary, note, session):
-    """Block the ticket."""
+@json_option
+def block(slug, summary, note, session, as_json):
+    """Block the ticket. The summary is the short reason, written as the
+    heading `### BLOCKED: <reason>` under `## Blocked`."""
     core.block(require(), slug, " ".join(summary), note,
                core.session_id(session))
+    emit(as_json, {"slug": slug, "state": "blocked"})
 
 
 @cli.command()
@@ -121,6 +157,16 @@ def lint():
 def ledger():
     """Regenerate TODO.md from the frontmatter."""
     core.regenerate_ledger(require())
+
+
+@cli.command()
+def clean():
+    """
+    Delete every done ticket that no not-done ticket refers to, in one
+    commit. A ticket referred to through `depends` frontmatter or a body
+    link is kept, with a warning.
+    """
+    core.clean(require())
 
 
 @cli.command()
@@ -166,7 +212,7 @@ def flag_order(backlog, in_progress, blocked, done):
     off sys.argv because click's typed options do not carry the order
     the flags were given in."""
     flag_to_state = dict(FLAG_TO_STATE)
-    on = {state for state, flag in flag_to_state.items()
+    on = {state for flag, state in flag_to_state.items()
           if {"--backlog": backlog, "--in-progress": in_progress,
               "--blocked": blocked, "--done": done}[flag]}
     if not on:
