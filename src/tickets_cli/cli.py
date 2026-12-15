@@ -107,6 +107,9 @@ def done(slug, session, no_git, forced, as_json):
     one, and mark a task that is closed but not done `CANCELLED: <why>`.
     --forced finishes anyway.
 
+    A backlog ticket is finished directly, without being taken: one
+    backlog → done transition.
+
     A blocked ticket is moved to in-progress first, as its own commit, and
     then finished; every block under `## Blocked` must carry its
     `#### RESOLVED:` subsection. Run by a human (session `manual`) without

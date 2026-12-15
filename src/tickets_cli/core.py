@@ -23,9 +23,9 @@ PROG = "tickets"
 STATES = ("backlog", "inprogress", "blocked", "done")
 # The legal state changes. `set_state` refuses any other pair, so a blocked
 # ticket reaches `done` only by way of `inprogress`.
-TRANSITIONS = {("backlog", "inprogress"), ("blocked", "inprogress"),
-               ("inprogress", "blocked"), ("inprogress", "done"),
-               ("inprogress", "backlog")}
+TRANSITIONS = {("backlog", "inprogress"), ("backlog", "done"),
+               ("blocked", "inprogress"), ("inprogress", "blocked"),
+               ("inprogress", "done"), ("inprogress", "backlog")}
 # The directory a ticket file lives in follows its state; backlog is the
 # only state whose file sits in the root.
 STATE_DIR = {"backlog": "", "inprogress": "in-progress",
@@ -328,9 +328,105 @@ def parse_ticket(path):
     return parse_ticket_text(text, path)
 
 
+# The frontmatter fields the CLI reads and writes. Any other top-level field
+# is kept as the raw lines it has in the file.
+KNOWN_FIELDS = ("title", "state", "session", "taken-at", "done-at",
+                "depends", "tickets-version")
+# A top-level frontmatter line that opens a field: a key, a colon, then a
+# space or the end of the line. Indented lines, comments and `- item` lines
+# belong to the field above them.
+KEY_LINE = re.compile(r"^([^\s#-][^:]*?):(?:\s|$)")
+# Entries of the dict `parse_ticket_text` returns whose names no field can
+# have, since a field name never starts with `#`: the raw lines of the
+# unknown fields, in file order (one list of lines per field), and the
+# clashes found in the frontmatter (messages that start with the field).
+RAW_FIELDS = "#raw"
+CLASHES = "#clashes"
+
+
+def field_blocks(lines):
+    """Group frontmatter `lines` into (line number, key, lines) blocks, one
+    per top-level field, trailing blank lines dropped. Also returns the
+    non-blank lines before the first field."""
+    blocks, stray = [], []
+    for n, line in enumerate(lines, start=2):
+        m = KEY_LINE.match(line)
+        if m:
+            blocks.append((n, m.group(1), [line]))
+        elif blocks:
+            blocks[-1][2].append(line)
+        elif line.strip():
+            stray.append(n)
+    for _, _, block in blocks:
+        while not block[-1].strip():
+            block.pop()
+    return blocks, stray
+
+
+def scalar_value(val):
+    """A one-line frontmatter value: a `[a, b]` flow list becomes a list,
+    a double-quoted string loses its quotes."""
+    flow = re.fullmatch(r"\[(.*)\]", val)
+    if flow:
+        return [x.strip().strip("\"'") for x in flow.group(1).split(",")
+                if x.strip()]
+    return re.sub(r'^"(.*)"$', r"\1", val)
+
+
+def block_items(rest):
+    """The leading `- item` lines of `rest` as stripped strings, and the
+    lines after them."""
+    items = []
+    while rest and re.match(r"^\s*-\s+", rest[0]):
+        items.append(re.sub(r"^\s*-\s+", "", rest[0]).strip())
+        rest = rest[1:]
+    return items, rest
+
+
+def known_value(block):
+    """The value of a known field's `block` of lines, and the lines of the
+    block that value does not use. Comments and blank lines are not counted
+    as unused."""
+    val = re.match(r"^[^:]*:\s*(.*)$", block[0]).group(1).strip()
+    if val == "":
+        value, rest = block_items(block[1:])
+    else:
+        value, rest = scalar_value(val), block[1:]
+    return value, [l for l in rest
+                   if l.strip() and not l.lstrip().startswith("#")]
+
+
+def sort_fields(blocks, stray):
+    """The frontmatter dict of the field `blocks` (see parse_ticket_text),
+    given the line numbers `stray` of lines before the first field."""
+    fm, clashes = {RAW_FIELDS: []}, []
+    if stray:
+        clashes.append(f"line {stray[0]} is before the first field")
+    first_line = {}
+    for n, key, block in blocks:
+        if key in first_line:
+            clashes.append(f"field `{key}` appears twice, on lines "
+                           f"{first_line[key]} and {n}")
+            continue
+        first_line[key] = n
+        if key not in KNOWN_FIELDS:
+            fm[RAW_FIELDS].append(block)
+            continue
+        fm[key], unused = known_value(block)
+        if unused:
+            clashes.append(f"field `{key}` has content the CLI cannot read "
+                           f"(line {n + block.index(unused[0])})")
+    fm[CLASHES] = clashes
+    return fm
+
+
 def parse_ticket_text(text, path):
     """Split ticket text into its frontmatter dict and body lines; `path`
-    names the source in errors."""
+    names the source in errors. The dict holds the known fields by name;
+    the other fields stay as raw lines under RAW_FIELDS. A frontmatter the
+    CLI cannot rewrite faithfully lists its clashes under CLASHES: a field
+    that appears twice, lines the CLI cannot read in a known field, and
+    lines before the first field."""
     lines = text.splitlines()
     if not lines or lines[0].strip() != "---":
         die(f"{path}: missing frontmatter")
@@ -338,28 +434,31 @@ def parse_ticket_text(text, path):
         end = lines[1:].index("---") + 1
     except ValueError:
         die(f"{path}: unterminated frontmatter")
-    fm, i = {}, 1
-    while i < end:
-        m = re.match(r"^([\w-]+):\s*(.*)$", lines[i])
-        if not m:
-            i += 1
-            continue
-        key, val = m.group(1), m.group(2).strip()
-        if val == "":
-            items = []
-            while i + 1 < end and re.match(r"^\s*-\s+", lines[i + 1]):
-                i += 1
-                items.append(re.sub(r"^\s*-\s+", "", lines[i]).strip())
-            fm[key] = items
-        elif val.startswith("[") and val.endswith("]"):
-            fm[key] = [x.strip().strip("\"'") for x in val[1:-1].split(",")
-                       if x.strip()]
-        else:
-            if len(val) >= 2 and val[0] == '"' and val[-1] == '"':
-                val = val[1:-1]
-            fm[key] = val
-        i += 1
-    return fm, lines[end + 1:]
+    return sort_fields(*field_blocks(lines[1:end])), lines[end + 1:]
+
+
+def clash_problems(slug, fm):
+    """One lint line per frontmatter clash of the parsed ticket."""
+    return [f"{slug}: {c}" for c in fm[CLASHES]]
+
+
+def refuse_clashes(slug, fm):
+    """Refuse to rewrite a ticket whose frontmatter has a clash: the CLI
+    would have to guess which line to keep."""
+    if fm[CLASHES]:
+        die(f"{slug}: frontmatter clash: {'; '.join(fm[CLASHES])}; fix the "
+            f"ticket file by hand (see `tickets lint`)")
+
+
+def session_lines(fm):
+    """The `session` frontmatter lines: none without a session, a scalar for
+    one, a block list for several."""
+    ids = sessions(fm)
+    if len(ids) == 1:
+        return [f"session: {ids[0]}"]
+    if ids:
+        return ["session:"] + [f"  - {s}" for s in ids]
+    return []
 
 
 def render_ticket(fm, body):
@@ -368,19 +467,14 @@ def render_ticket(fm, body):
         body.pop(0)
     out_lines = ["---",
                  f'title: "{fm["title"]}"',
-                 f"state: {fm['state']}"]
-    ids = sessions(fm)
-    if len(ids) == 1:
-        out_lines.append(f"session: {ids[0]}")
-    elif ids:
-        out_lines.append("session:")
-        out_lines += [f"  - {s}" for s in ids]
+                 f"state: {fm['state']}"] + session_lines(fm)
     if fm.get("taken-at"):
         out_lines.append(f"taken-at: {fm['taken-at']}")
     if fm.get("done-at"):
         out_lines.append(f"done-at: {fm['done-at']}")
     if fm.get("depends"):
         out_lines.append("depends: [" + ", ".join(fm["depends"]) + "]")
+    out_lines += sum(fm.get(RAW_FIELDS, []), [])
     out_lines += [f"tickets-version: {fm.get('tickets-version', tool_version())}",
                   "---", ""]
     return "\n".join(out_lines + body).rstrip("\n") + "\n"
@@ -410,6 +504,7 @@ def load_ticket(t, slug):
     if p is None or not os.path.exists(p):
         die(f"no such ticket: {slug}")
     fm, body = parse_ticket(p)
+    refuse_clashes(slug, fm)
     if fm.get("state") not in STATES:
         die(f"{slug}: bad state {fm.get('state')!r}")
     return fm, body
@@ -834,7 +929,13 @@ def write_context_rule(t, order):
 
 
 def finish_target(t, slug, sid):
+    """The loaded ticket that `done` finishes. A `backlog` ticket closes
+    directly: nobody claims it, so there is no owner to match. Any other
+    state but `inprogress` refuses; `manual` finishes an `inprogress`
+    ticket owned by any session."""
     fm, body = load_ticket(t, slug)
+    if fm["state"] == "backlog":
+        return fm, body
     if fm["state"] != "inprogress":
         die(f"{slug} is {fm['state']}, not inprogress")
     if sid != MANUAL and owner(fm) != sid:
@@ -920,9 +1021,10 @@ def refuse_unchecked_tasks(slug, tasks):
 
 def done(t, slug, sid, no_git=False, forced=False):
     """Finish the ticket. Unchecked tasks (`- [ ]`) in the body refuse the
-    finish unless `forced`. A blocked ticket is first moved to inprogress,
-    so finishing it is the transitions blocked → inprogress → done, each
-    with its own commit. Returns what the command reports."""
+    finish unless `forced`. A backlog ticket is finished directly, as the
+    one transition backlog → done. A blocked ticket is first moved to
+    inprogress, so finishing it is the transitions blocked → inprogress →
+    done, each with its own commit. Returns what the command reports."""
     fm, body = load_ticket(t, slug)
     tasks = unchecked_tasks(body)
     if tasks and not forced:
@@ -1221,6 +1323,7 @@ def lint_problems(t):
             continue
         fms[slug] = parsed
         fm, body = parsed
+        problems += clash_problems(slug, fm)
         if fm.get("state") not in STATES:
             problems.append(f"{slug}: bad state {fm.get('state')!r}")
             continue

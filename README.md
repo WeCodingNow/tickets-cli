@@ -32,7 +32,10 @@ Run `tickets --help` for the full list; highlights:
   selection, sections render in flag order. `--together` merges the
   selection into one flat list without headings; `--json` emits a JSON
   object keyed by state (or one array with `--together`).
-- `tickets lint` — check the mechanical invariants.
+- `tickets lint` — check the mechanical invariants, among them frontmatter
+  clashes (a field that appears twice, lines the CLI cannot read in a known
+  field). Frontmatter fields the CLI does not know are kept verbatim by every
+  rewrite and are not linted.
 - `tickets clean` — delete every done ticket that no not-done ticket
   refers to, in one commit. A done ticket referred to through `depends`
   frontmatter or a body link is kept, with a warning.
@@ -40,7 +43,8 @@ Run `tickets --help` for the full list; highlights:
   agent-facing details live in the skill, and the full format and
   procedures are specified in `~/.claude/skills/tickets/ARCHITECTURE.md`.
   `done` refuses while the body has an unchecked `- [ ]` task (`--forced`/`-f`
-  overrides); `block` needs a short reason, written as
+  overrides); a `backlog` ticket is finished directly, without `take`;
+  `block` needs a short reason, written as
   `### BLOCKED: <reason>`, and a blocked ticket moves on only once each block
   has a `#### RESOLVED: <explanation>` subsection. `take`, `done` and `block`
   take `--json`.
