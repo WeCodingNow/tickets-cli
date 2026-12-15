@@ -13,8 +13,10 @@ import fcntl
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 from datetime import datetime
 from importlib.metadata import version as package_version
 from importlib.resources import files as package_files
@@ -73,15 +75,17 @@ def template(name):
     return (package_files("tickets_cli") / "templates" / name).read_text()
 
 
-def run(args, cwd=None):
-    r = subprocess.run(args, cwd=cwd, capture_output=True, text=True)
+def run(args, cwd=None, env=None, text_in=None):
+    r = subprocess.run(args, cwd=cwd, env=env, input=text_in,
+                       capture_output=True, text=True)
     if r.returncode != 0:
         die(f"`{' '.join(args)}` failed: {r.stderr.strip()}")
     return r.stdout
 
 
-def try_run(args, cwd=None):
-    r = subprocess.run(args, cwd=cwd, capture_output=True, text=True)
+def try_run(args, cwd=None, env=None):
+    r = subprocess.run(args, cwd=cwd, env=env, capture_output=True,
+                       text=True)
     return r.returncode, r.stdout.strip()
 
 
@@ -222,27 +226,79 @@ def refuse_protected_branch(root):
             f"Ask the human where ticket commits should go.")
 
 
-def commit(t, message, paths):
-    """Commit exactly the given paths, under the lock. A no-op when the
-    paths match HEAD already. The message carries the `ai(tickets):` prefix
-    so ticket commits stand out in any repository's log."""
+def head_text(repo, rel):
+    """The text of `rel` at HEAD, or None when HEAD has no such file."""
+    r = subprocess.run(["git", "-C", repo, "show", f"HEAD:{rel}"],
+                       capture_output=True, text=True)
+    return r.stdout if r.returncode == 0 else None
+
+
+def merged_ledger(repo, todo, slugs):
+    """`TODO.md` as `commit` records it for a change to the tickets `slugs`:
+    the text HEAD has, with only the entry lines of `slugs` taken from the
+    worktree file. The whole worktree file when HEAD has none. Returns the
+    path relative to `repo` and the text."""
+    rel = os.path.relpath(todo, repo)
+    with open(todo) as f:
+        work = f.read()
+    base = head_text(repo, rel)
+    return rel, work if base is None else merge_ledger(base, work, set(slugs))
+
+
+def stage_path(repo, env, rel):
+    """Set `rel` in the index `env` names to the worktree file, or remove it
+    from there when the file is gone."""
+    gone = not os.path.exists(os.path.join(repo, rel))
+    run(["git", "-C", repo, "update-index",
+         "--force-remove" if gone else "--add", "--", rel], env=env)
+
+
+def commit_selection(repo, message, rels, ledger):
+    """Commit the files `rels` as the worktree holds them (deletions
+    included) and `ledger`, a (path, text) pair or None, through a scratch
+    index seeded from HEAD. Whatever else is modified, untracked or staged
+    in the repository stays out of the commit and stays as it is. Returns
+    False when the selection equals HEAD. The real index entries of the
+    committed paths are then set to the new HEAD."""
+    scratch = tempfile.mkdtemp()
+    env = {**os.environ, "GIT_INDEX_FILE": os.path.join(scratch, "index")}
+    git = ["git", "-C", repo]
+    try:
+        if try_run(git + ["rev-parse", "--verify", "-q", "HEAD"])[0] == 0:
+            run(git + ["read-tree", "HEAD"], env=env)
+        for rel in rels:
+            stage_path(repo, env, rel)
+        if ledger:
+            blob = run(git + ["hash-object", "-w", "--stdin"], env=env,
+                       text_in=ledger[1]).strip()
+            run(git + ["update-index", "--add", "--cacheinfo",
+                       f"100644,{blob},{ledger[0]}"], env=env)
+        if try_run(git + ["diff", "--cached", "--quiet"], env=env)[0] == 0:
+            return False
+        run(git + ["commit", "-q", "-m", message], env=env)
+    finally:
+        shutil.rmtree(scratch)
+    run(git + ["reset", "-q", "--"] + rels + ([ledger[0]] if ledger else []))
+    return True
+
+
+def commit(t, message, paths, ledger_slugs=()):
+    """Commit exactly the files `paths` and, for `ledger_slugs`, the entry
+    lines of those tickets in `TODO.md`, under the lock; nothing else the
+    repository has modified, untracked or staged goes in. A no-op when the
+    selection matches HEAD already. The message carries the `ai(tickets):`
+    prefix so ticket commits stand out in any repository's log."""
     message = "ai(tickets): " + message
-    root = project_root(t)
+    repo = project_root(t)
+    if not is_nested(t):
+        refuse_protected_branch(repo)
+    rels = sorted({os.path.relpath(p, repo) for p in paths})
     with Lock(t):
-        if is_nested(t):
-            repo = t
-            run(["git", "-C", t, "add", "-A"])
-        else:
-            refuse_protected_branch(root)
-            repo = root
-            rels = [os.path.relpath(p, root) for p in paths]
-            run(["git", "-C", root, "add", "--"] + rels)
-        code, _ = try_run(["git", "-C", repo, "diff", "--cached", "--quiet"])
-        if code == 0:
-            out(f"no changes to commit for: {message}")
-            return
-        run(["git", "-C", repo, "commit", "-m", message])
-    out(f"committed: {message}")
+        ledger = merged_ledger(repo, os.path.join(t, "TODO.md"),
+                               ledger_slugs) if ledger_slugs else None
+        made = commit_selection(repo, message, rels, ledger)
+    out(f"committed: {message}" if made
+        else f"no changes to commit for: {message}")
 
 
 def uncommitted(repo, t):
@@ -271,6 +327,17 @@ def guarded_value(fm, field):
     return sessions(fm) if field == "session" else fm.get(field)
 
 
+def refuse_guarded_edits(slug, rel, head_fm, fm):
+    """Refuse a hand edit of a field that moves only through `tickets`
+    commands, comparing the ticket's frontmatter `fm` with the HEAD one."""
+    changed = [f for f in GUARDED_FIELDS
+               if guarded_value(head_fm, f) != guarded_value(fm, f)]
+    if changed:
+        die(f"{slug}: {', '.join(changed)} changed by hand; these fields "
+            f"move only through `tickets` commands. Restore them in "
+            f"{rel}.")
+
+
 def check_manual_edits(t, slug, fm):
     """Validate a human's uncommitted work on the ticket before the CLI
     commits the state change on top of it. Returns the repository that
@@ -287,34 +354,41 @@ def check_manual_edits(t, slug, fm):
             f"repository nor tracked by the project repository (--no-git "
             f"skips git)")
     head_fm, _ = parse_ticket_text(head_text, f"HEAD:{rel}")
-    changed = [f for f in GUARDED_FIELDS
-               if guarded_value(head_fm, f) != guarded_value(fm, f)]
-    if changed:
-        die(f"{slug}: {', '.join(changed)} changed by hand; these fields "
-            f"move only through `tickets` commands. Restore them in "
-            f"{rel}.")
+    refuse_guarded_edits(slug, rel, head_fm, fm)
     entries = uncommitted(repo, t)
     status = entries.get(path)
     if status and status[1] != " ":
         die(f"{slug} has unstaged changes; stage them with "
             f"`git -C {repo} add {rel}` so they go into the commit "
             f"(--no-git skips git)")
-    if os.path.join(t, "TODO.md") in entries:
-        die("TODO.md has uncommitted changes; the ledger is committed with "
-            "the ticket, so commit or stash them first (--no-git skips git)")
     return repo, entries
 
 
-def commit_paths(t, repo, message, paths):
-    """Commit only `paths` as the worktree holds them, whatever else is
-    staged; other staged changes stay staged. The message carries the
-    `ai(tickets):` prefix."""
-    message = "ai(tickets): " + message
+def tracked_among(repo, paths):
+    """The members of `paths` that the repository tracks."""
+    if not paths:
+        return set()
     rels = [os.path.relpath(p, repo) for p in paths]
-    with Lock(t):
-        run(["git", "-C", repo, "add", "-A", "--"] + rels)
-        run(["git", "-C", repo, "commit", "-m", message, "--"] + rels)
-    out(f"committed: {message}")
+    listed = run(["git", "-C", repo, "ls-files", "-z", "--"] + rels)
+    return {os.path.join(repo, r) for r in listed.split("\0") if r}
+
+
+def commit_transition(t, message, paths, rewritten, slugs, dirty):
+    """Commit a transition: its ticket files `paths`, and the `TODO.md`
+    entry lines of the tickets `slugs`. Files whose links the move
+    `rewritten` ride along only when the repository tracks them and they
+    carried no other uncommitted change before the move (`dirty`, from
+    `uncommitted`); the rest keep the rewrite in the worktree, uncommitted,
+    and are listed."""
+    repo = project_root(t)
+    others = set(rewritten) - set(paths) - {os.path.join(t, "TODO.md")}
+    ride = others & tracked_among(repo, others) - set(dirty)
+    left = sorted(others - ride)
+    if left:
+        out("links rewritten in files that are untracked or have uncommitted "
+            "changes, left uncommitted: "
+            + ", ".join(os.path.relpath(p, t) for p in left))
+    commit(t, message, set(paths) | ride, slugs)
 
 
 # ------------------------------------------------------------ frontmatter
@@ -680,9 +754,48 @@ def ledger_text(t, entries):
     return "\n".join(body).rstrip("\n") + "\n"
 
 
-def write_ledger(t, entries):
+def entry_slug(line):
+    """The slug a ledger entry line names, None for any other line."""
+    m = LEDGER_ENTRY.match(line)
+    return m.group(1) if m else None
+
+
+def entry_lines(text, slugs):
+    """The entry lines of `text` that name a ticket of `slugs`, by slug, in
+    the order `text` has them."""
+    return {entry_slug(l): l for l in text.splitlines()
+            if entry_slug(l) in slugs}
+
+
+def merge_ledger(base, work, slugs):
+    """`base` with the entry lines of the tickets `slugs` taken from `work`:
+    an entry present in both is replaced in place, one only in `base` is
+    dropped, one only in `work` is added after the last entry of `base`
+    (at the end when `base` has none). Every other line of `base` stays."""
+    mine = entry_lines(work, slugs)
+    merged, last = [], 0
+    for line in base.splitlines():
+        slug = entry_slug(line)
+        if slug in slugs:
+            if slug not in mine:
+                continue
+            line = mine.pop(slug)
+        merged.append(line)
+        if slug:
+            last = len(merged)
+    at = last or len(merged)
+    merged[at:at] = list(mine.values())
+    return "\n".join(merged) + "\n"
+
+
+def set_ledger_entry(t, slug, present):
+    """Add the ledger entry of ticket `slug` to `TODO.md` (after the last
+    entry) or remove it, leaving every other line as it is."""
+    _, lines, _ = read_ledger(t)
+    want = ledger_entry(t, slug) if present else ""
+    new = merge_ledger("\n".join(lines) + "\n", want + "\n", {slug})
     with open(os.path.join(t, "TODO.md"), "w") as f:
-        f.write(ledger_text(t, entries))
+        f.write(new)
 
 
 # ---------------------------------------------------------------- session
@@ -770,13 +883,11 @@ def new(t, slug, title, depends):
     if find_ticket(t, slug):
         die(f"ticket already exists: {slug}")
     fm, body = parse_new(t, slug, title, depends)
-    entries, _, _ = read_ledger(t)
-    entries.append({"slug": slug, "file": ""})
     with Lock(t):
         path, _ = write_ticket(t, slug, fm, body)
-        write_ledger(t, entries)
+        set_ledger_entry(t, slug, True)
         fix_links(t)
-    commit(t, f"new {slug}", [path, os.path.join(t, "TODO.md")])
+    commit(t, f"new {slug}", [path], {slug})
     out(f"created {slug} in backlog (appended to the end of Open; move the "
         f"line to repriorize)")
 
@@ -884,6 +995,7 @@ def take(t, slug, sid, bind):
         bind = in_linked_worktree()
     order = batch(t, slug, sid)
     ref = work_ref(t)
+    dirty = uncommitted(project_root(t), t)
     paths, moved = set(), {}
     with Lock(t):
         for s in order:
@@ -892,9 +1004,8 @@ def take(t, slug, sid, bind):
             old, new = write_ticket(t, s, fm, body)
             paths |= {old, new}
             note_move(moved, old, new)
-    fix_links(t, moved)
-    paths.add(os.path.join(t, "TODO.md"))
-    commit(t, f"take {slug}", sorted(paths))
+    rewritten = fix_links(t, moved)
+    commit_transition(t, f"take {slug}", paths, rewritten, set(order), dirty)
     if bind:
         write_context_rule(t, order)
     if len(order) > 1:
@@ -947,49 +1058,38 @@ def write_transition(t, slug, fm, body, drop_from_ledger):
     """Write the ticket file in its new state and, for `drop_from_ledger`,
     remove its ledger entry. Returns the touched paths and the `moved` map
     `fix_links` takes."""
-    paths, moved = {os.path.join(t, "TODO.md")}, {}
+    paths, moved = set(), {}
     with Lock(t):
         old, new = write_ticket(t, slug, fm, body)
         paths |= {old, new}
         note_move(moved, old, new)
         if drop_from_ledger:
-            entries, _, _ = read_ledger(t)
-            write_ledger(t, [e for e in entries if e["slug"] != slug])
+            set_ledger_entry(t, slug, False)
     return paths, moved
-
-
-def commit_manual(t, repo, dirty, message, paths, rewritten):
-    """Commit a human's transition. Links rewritten in a file that already
-    had uncommitted changes stay in the worktree: committing the file would
-    commit those changes too."""
-    left = [p for p in rewritten if p in dirty]
-    if left:
-        out("links rewritten in files with uncommitted changes, left "
-            "uncommitted: " + ", ".join(os.path.relpath(p, t) for p in left))
-    paths |= {p for p in rewritten if p not in dirty}
-    commit_paths(t, repo, message, sorted(paths))
 
 
 def move(t, slug, fm, body, state, sid, no_git, verb, ref=None,
          drop_from_ledger=False):
     """Carry out one transition of the loaded ticket: write the files,
-    rewrite the links, commit as `<verb> <slug>`. A human's commit
-    (`manual <verb> <slug>`) carries the ticket's staged edits with the
-    state change and nothing else that is staged; `no_git` rewrites the files
-    and commits nothing."""
+    rewrite the links, commit as `<verb> <slug>`. The commit holds the
+    ticket's files, the ticket's line of the ledger and the clean files
+    whose links changed. A human's commit (`manual <verb> <slug>`) carries
+    the ticket's staged edits with the state change; `no_git` rewrites the
+    files and commits nothing."""
     manual = sid == MANUAL
-    repo, dirty = check_manual_edits(t, slug, fm) \
-        if manual and not no_git else (None, {})
+    repo = project_root(t)
+    if no_git:
+        dirty = {}
+    elif manual:
+        dirty = check_manual_edits(t, slug, fm)[1]
+    else:
+        dirty = uncommitted(repo, t)
     set_state(fm, body, state, sid, ref=ref)
     paths, moved = write_transition(t, slug, fm, body, drop_from_ledger)
-    rewritten = [p for p in fix_links(t, moved) if p not in paths]
-    if no_git:
-        return
-    if manual:
-        commit_manual(t, repo, dirty, f"manual {verb} {slug}", paths,
-                      rewritten)
-    else:
-        commit(t, f"{verb} {slug}", sorted(paths))
+    rewritten = fix_links(t, moved)
+    if not no_git:
+        message = f"manual {verb} {slug}" if manual else f"{verb} {slug}"
+        commit_transition(t, message, paths, rewritten, {slug}, dirty)
 
 
 def unblock(t, slug, sid, no_git):
@@ -1056,25 +1156,29 @@ def block_reason(summary):
 def block(t, slug, summary, note, sid):
     reason = block_reason(summary)
     fm, body = finish_target(t, slug, sid)
+    dirty = uncommitted(project_root(t), t)
     set_state(fm, body, "blocked", sid)
     body = insert_blocked(body, reason, note)
     moved = {}
     with Lock(t):
         old, new = write_ticket(t, slug, fm, body)
         note_move(moved, old, new)
-    fix_links(t, moved)
-    commit(t, f"block {slug} on {reason}", sorted({old, new}))
+    rewritten = fix_links(t, moved)
+    commit_transition(t, f"block {slug} on {reason}", {old, new}, rewritten,
+                      {slug}, dirty)
 
 
 def release(t, slug, sid):
     fm, body = finish_target(t, slug, sid)
+    dirty = uncommitted(project_root(t), t)
     set_state(fm, body, "backlog", sid)
     moved = {}
     with Lock(t):
         old, new = write_ticket(t, slug, fm, body)
         note_move(moved, old, new)
-    fix_links(t, moved)
-    commit(t, f"release {slug}", sorted({old, new}))
+    rewritten = fix_links(t, moved)
+    commit_transition(t, f"release {slug}", {old, new}, rewritten, {slug},
+                      dirty)
     out(f"released {slug} to backlog; record in its body what is already "
         f"done")
 
@@ -1552,33 +1656,56 @@ def render_list_json(t, states, together):
 
 # ----------------------------------------------------------- stop-check
 
-def stop_check():
-    """Stop hook: warn when this session would leave tickets inprogress."""
+def inprogress_owned(t, sid):
+    """The slugs of the `inprogress` tickets whose owner is session `sid`."""
+    parsed = [(n[:-3], try_parse(os.path.join(t, sub, n)))
+              for sub, n in ticket_files(t)]
+    return [slug for slug, p in parsed
+            if p and p[0].get("state") == "inprogress" and owner(p[0]) == sid]
+
+
+def running_subagents(data):
+    """The background subagents the Stop hook input `data` lists as still
+    running, as `<agent_type> <id>` strings. Background shell tasks are not
+    counted."""
+    tasks = data.get("background_tasks") or []
+    return [f"{x.get('agent_type', 'subagent')} {x.get('id')}"
+            for x in tasks
+            if x.get("type") == "subagent" and x.get("status") == "running"]
+
+
+def hook_input():
+    """The JSON object a hook receives on stdin, empty when there is none
+    or it does not parse."""
     try:
-        data = json.load(sys.stdin) if not sys.stdin.isatty() else {}
+        return json.load(sys.stdin) if not sys.stdin.isatty() else {}
     except Exception:
-        data = {}
+        return {}
+
+
+def hooked_session_tickets(data):
+    """The `inprogress` tickets owned by the session a hook input `data`
+    names (else `$CLAUDE_CODE_SESSION_ID`); none without a session or a
+    `.tickets/`."""
     sid = data.get("session_id") or os.environ.get("CLAUDE_CODE_SESSION_ID")
-    if not sid:
-        sys.exit(0)
     t = find_tickets_dir()
-    if t is None:
-        sys.exit(0)
-    mine = []
-    for sub in SUBDIRS:
-        d = os.path.join(t, sub) if sub else t
-        if not os.path.isdir(d):
-            continue
-        for name in os.listdir(d):
-            if not name.endswith(".md") or name == "TODO.md":
-                continue
-            try:
-                fm, _ = parse_ticket(os.path.join(d, name))
-            except SystemExit:
-                continue
-            if fm.get("state") == "inprogress" and owner(fm) == sid:
-                mine.append(name[:-3])
+    return inprogress_owned(t, sid) if sid and t else []
+
+
+def stop_check():
+    """Stop hook: block the end of a turn that would leave tickets of this
+    session inprogress, unless background subagents are still running: the
+    turn that follows the last one's completion makes the decision."""
+    data = hook_input()
+    mine = hooked_session_tickets(data)
     if not mine:
+        sys.exit(0)
+    waiting = running_subagents(data)
+    if waiting:
+        print(f"{PROG}: tickets inprogress ({', '.join(mine)}) while "
+              f"background subagents run: {', '.join(waiting)}; the turn may "
+              f"end, the next one after they finish must finish, block or "
+              f"release each ticket.", file=sys.stderr)
         sys.exit(0)
     print(f"{PROG}: session ends with tickets still inprogress: "
           f"{', '.join(mine)}. Finish, block or release each one first "
